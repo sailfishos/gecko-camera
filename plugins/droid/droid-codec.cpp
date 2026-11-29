@@ -601,7 +601,15 @@ bool DroidVideoDecoder::init(VideoDecoderMetadata metadata)
     if (m_use_media_buffers) {
         DroidMediaColourFormatConstants c;
         droid_media_colour_format_constants_init (&c);
-        m_metadata.color_format = c.OMX_COLOR_FormatYUV420Flexible;
+        // Some CCodec2 devices on Android 11 can't output YUV420Flexible without
+        // using QC2ImageConverter. Using a converter makes droidmedia acquire
+        // non-null GraphicBuffers and never release the ones it holds (See PR#111)
+        // Using YUV420PackedSemiPlanar32m fixes this behavior without droidmedia fix.
+        if (DroidSystemInfo::envIsSet("GECKO_CAMERA_DROID_QCOM_LINEAR_NV12")) {
+            m_metadata.color_format = c.QOMX_COLOR_FormatYUV420PackedSemiPlanar32m;
+        } else {
+            m_metadata.color_format = c.OMX_COLOR_FormatYUV420Flexible;
+        }
         m_metadata.parent.flags =
             static_cast <DroidMediaCodecFlags> (DROID_MEDIA_CODEC_HW_ONLY);
     } else {
