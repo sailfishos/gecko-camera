@@ -51,6 +51,10 @@ static const char *codecTypeToDroidMime(CodecType codecType)
     return NULL;
 }
 
+// Some producers include a few bytes of row alignment padding past the last
+// chroma sample, so allow a small slack when matching the buffer size.
+static const size_t kLayoutSlack = 64;
+
 class DroidVideoFrameYUVMapper
 {
 public:
@@ -65,9 +69,20 @@ public:
 
         reset();
         m_yOffset = 0;
+        m_cbOffset = 0;
+        m_crOffset = 0;
         m_requiredSize = 0;
-        m_template.width = md->width;
-        m_template.height = rect->bottom - rect->top;
+        m_template = YCbCrFrame();
+        m_halFormat = md->hal_format;
+        m_visibleWidth = md->width;
+        m_visibleHeight = rect->bottom - rect->top;
+        m_template.width = m_visibleWidth;
+        m_template.height = m_visibleHeight;
+        m_defaultStride = 0;
+        m_defaultSliceHeight = 0;
+        m_sliceHeight = 0;
+        m_nv12 = false;
+        m_haveMetaStride = false;
 #define _ALIGN_SIZE(sz, align) (((sz) + (align) - 1) & ~((align) - 1))
         if (md->hal_format == c.QOMX_COLOR_FormatYUV420PackedSemiPlanar32m) {
             unsigned int height = _ALIGN_SIZE(md->height, 32);
@@ -75,12 +90,19 @@ public:
             m_cbOffset = m_template.yStride * height;
             m_crOffset = m_cbOffset + 1;
             m_template.chromaStep = 2;
+            m_sliceHeight = height;
         } else if (md->hal_format == c.OMX_COLOR_FormatYUV420SemiPlanar) {
+            uint32_t stride = _ALIGN_SIZE(md->width, 16);
             uint32_t height = md->height;
-            m_template.yStride = m_template.cStride = _ALIGN_SIZE(md->width, 16);
-            m_cbOffset = m_template.yStride * height;
-            m_crOffset = m_cbOffset + 1;
-            m_template.chromaStep = 2;
+            if (md->stride >= md->width && md->slice_height >= md->height) {
+                stride = md->stride;
+                height = md->slice_height;
+                m_haveMetaStride = true;
+            }
+            m_defaultStride = stride;
+            m_defaultSliceHeight = height;
+            m_nv12 = true;
+            setNV12Layout(stride, height);
         } else if (md->hal_format == c.OMX_COLOR_FormatYUV420Planar) {
             // md->height is the decoder-reported slice height. Aligning it
             // again can move the chroma planes past compact I420 buffers.
@@ -90,11 +112,187 @@ public:
             m_cbOffset = m_template.yStride * height;
             m_crOffset = m_cbOffset + (m_template.yStride * height) / 4;
             m_template.chromaStep = 1;
+            m_sliceHeight = height;
         } else {
             LOGE("Unsupported color format " << md->hal_format);
             return false;
         }
 #undef _ALIGN_SIZE
+        if (!m_nv12) {
+            updatePointersAndRequiredSize();
+        }
+        m_ready = true;
+        return true;
+    }
+
+    YCbCrFrame mapYCbCr(DroidMediaCodecData *decoded) const
+    {
+        YCbCrFrame frame = m_template;
+        uint8_t *data = static_cast<uint8_t *>(decoded->data.data);
+        frame.y  = data + (unsigned long)m_template.y;
+        frame.cb = data + (unsigned long)m_template.cb;
+        frame.cr = data + (unsigned long)m_template.cr;
+        frame.timestampUs = decoded->ts / 1000;
+        return frame;
+    }
+
+    // Codec2 may expose aligned NV12 buffers (for example 1024x512 for
+    // 854x480) and the client-visible format contains neither the stride nor
+    // the slice height. Recover them from the actual decoded buffer size.
+    void adjustForBufferSize(size_t bufferSize)
+    {
+        if (!m_ready || !m_nv12 || !bufferSize) {
+            return;
+        }
+        if (m_lastBufferSize == bufferSize) {
+            return;
+        }
+        m_lastBufferSize = bufferSize;
+        if (m_haveMetaStride) {
+            return;
+        }
+
+        const size_t defaultRequired = nv12RequiredSize(
+            m_defaultStride, m_defaultSliceHeight, m_visibleWidth, m_visibleHeight);
+        const size_t defaultFull = nv12FullSize(m_defaultStride, m_defaultSliceHeight);
+        const bool defaultMatches =
+            (bufferSize >= defaultRequired && bufferSize - defaultRequired <= kLayoutSlack) ||
+            (bufferSize >= defaultFull && bufferSize - defaultFull <= kLayoutSlack);
+        if (defaultMatches) {
+            return;
+        }
+
+        vector<pair<uint32_t, uint32_t> > layouts = findLayouts(bufferSize, true);
+        if (layouts.empty()) {
+            layouts = findLayouts(bufferSize, false);
+        }
+        if (layouts.size() == 1) {
+            const uint32_t stride = layouts[0].first;
+            const uint32_t sliceHeight = layouts[0].second;
+            if (stride != m_template.yStride || sliceHeight != m_sliceHeight) {
+                LOGI("Adjusted NV12 layout for buffer size " << bufferSize
+                     << ": stride " << stride
+                     << " slice height " << sliceHeight);
+                setNV12Layout(stride, sliceHeight);
+            }
+        } else if (layouts.size() > 1) {
+            LOGI("Ambiguous NV12 layout for buffer size " << bufferSize
+                 << " (" << layouts.size() << " candidates)");
+        }
+    }
+
+    size_t requiredSize() const
+    {
+        return m_requiredSize;
+    }
+
+    bool ready() const
+    {
+        return m_ready;
+    }
+
+    void reset()
+    {
+        m_ready = false;
+        m_lastBufferSize = 0;
+        m_nv12 = false;
+        m_haveMetaStride = false;
+    }
+
+private:
+    static size_t requiredPlaneSize(size_t offset,
+                                    uint32_t stride,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t step)
+    {
+        if (!width || !height) {
+            return offset;
+        }
+        return offset + (height - 1) * stride + (width - 1) * step + 1;
+    }
+
+    static size_t nv12RequiredSize(uint32_t stride,
+                                   uint32_t sliceHeight,
+                                   uint32_t width,
+                                   uint32_t height)
+    {
+        const size_t cbOffset = (size_t)stride * sliceHeight;
+        const uint32_t chromaWidth = (width + 1) / 2;
+        const uint32_t chromaHeight = (height + 1) / 2;
+        const size_t cb = requiredPlaneSize(cbOffset, stride,
+                                            chromaWidth, chromaHeight, 2);
+        const size_t cr = requiredPlaneSize(cbOffset + 1, stride,
+                                            chromaWidth, chromaHeight, 2);
+        return max(cb, cr);
+    }
+
+    static size_t nv12FullSize(uint32_t stride, uint32_t sliceHeight)
+    {
+        return (size_t)stride * (sliceHeight + (sliceHeight + 1) / 2);
+    }
+
+    static vector<uint32_t> candidateAlignments(uint32_t value)
+    {
+        vector<uint32_t> result;
+        if (!value) {
+            return result;
+        }
+        for (uint32_t align = 2; align <= 16384; align <<= 1) {
+            const uint32_t candidate = ((value + align - 1) / align) * align;
+            if (candidate < value) {
+                continue;
+            }
+            if (find(result.begin(), result.end(), candidate) == result.end()) {
+                result.push_back(candidate);
+            }
+        }
+        return result;
+    }
+
+    vector<pair<uint32_t, uint32_t> > findLayouts(size_t bufferSize,
+                                                  bool wrapped) const
+    {
+        vector<pair<uint32_t, uint32_t> > layouts;
+        const vector<uint32_t> strides = candidateAlignments(m_visibleWidth);
+        const vector<uint32_t> slices = candidateAlignments(m_visibleHeight);
+        for (vector<uint32_t>::const_iterator s = strides.begin();
+             s != strides.end(); ++s) {
+            if (*s < m_visibleWidth) {
+                continue;
+            }
+            for (vector<uint32_t>::const_iterator v = slices.begin();
+                 v != slices.end(); ++v) {
+                if (*v < m_visibleHeight || *v > m_visibleHeight + 512) {
+                    continue;
+                }
+                const size_t expected = wrapped
+                    ? nv12RequiredSize(*s, *v, m_visibleWidth, m_visibleHeight)
+                    : nv12FullSize(*s, *v);
+                if (expected > bufferSize || bufferSize - expected > kLayoutSlack) {
+                    continue;
+                }
+                const pair<uint32_t, uint32_t> layout(*s, *v);
+                if (find(layouts.begin(), layouts.end(), layout) == layouts.end()) {
+                    layouts.push_back(layout);
+                }
+            }
+        }
+        return layouts;
+    }
+
+    void setNV12Layout(uint32_t stride, uint32_t sliceHeight)
+    {
+        m_template.yStride = m_template.cStride = stride;
+        m_template.chromaStep = 2;
+        m_cbOffset = (size_t)stride * sliceHeight;
+        m_crOffset = m_cbOffset + 1;
+        m_sliceHeight = sliceHeight;
+        updatePointersAndRequiredSize();
+    }
+
+    void updatePointersAndRequiredSize()
+    {
         m_template.y = reinterpret_cast<const uint8_t *>(m_yOffset);
         m_template.cb = reinterpret_cast<const uint8_t *>(m_cbOffset);
         m_template.cr = reinterpret_cast<const uint8_t *>(m_crOffset);
@@ -115,47 +313,6 @@ public:
                                                (m_template.width + 1) / 2,
                                                (m_template.height + 1) / 2,
                                                m_template.chromaStep));
-        m_ready = true;
-        return true;
-    }
-
-    YCbCrFrame mapYCbCr(DroidMediaCodecData *decoded) const
-    {
-        YCbCrFrame frame = m_template;
-        uint8_t *data = static_cast<uint8_t *>(decoded->data.data);
-        frame.y  = data + (unsigned long)m_template.y;
-        frame.cb = data + (unsigned long)m_template.cb;
-        frame.cr = data + (unsigned long)m_template.cr;
-        frame.timestampUs = decoded->ts / 1000;
-        return frame;
-    }
-
-    size_t requiredSize() const
-    {
-        return m_requiredSize;
-    }
-
-    bool ready() const
-    {
-        return m_ready;
-    }
-
-    void reset()
-    {
-        m_ready = false;
-    }
-
-private:
-    static size_t requiredPlaneSize(size_t offset,
-                                    uint16_t stride,
-                                    uint16_t width,
-                                    uint16_t height,
-                                    uint16_t step)
-    {
-        if (!width || !height) {
-            return offset;
-        }
-        return offset + (height - 1) * stride + (width - 1) * step + 1;
     }
 
     YCbCrFrame m_template;
@@ -163,7 +320,16 @@ private:
     size_t m_cbOffset = 0;
     size_t m_crOffset = 0;
     size_t m_requiredSize = 0;
+    size_t m_lastBufferSize = 0;
+    uint32_t m_halFormat = 0;
+    uint32_t m_visibleWidth = 0;
+    uint32_t m_visibleHeight = 0;
+    uint32_t m_defaultStride = 0;
+    uint32_t m_defaultSliceHeight = 0;
+    uint32_t m_sliceHeight = 0;
     bool m_ready;
+    bool m_nv12 = false;
+    bool m_haveMetaStride = false;
 };
 
 class DroidCodecManager : public CodecManager
@@ -834,6 +1000,9 @@ void DroidVideoDecoder::error(string errorDescription)
 void DroidVideoDecoder::dataAvailable(DroidMediaCodecData *decoded)
 {
     if (m_decoderListener && m_mapper.ready()) {
+        if (decoded->data.size > 0) {
+            m_mapper.adjustForBufferSize(decoded->data.size);
+        }
         if (!decoded->data.data || decoded->data.size < m_mapper.requiredSize()) {
             ostringstream errorDesc;
             errorDesc << "Decoded buffer too small: " << decoded->data.size
